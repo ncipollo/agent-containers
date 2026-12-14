@@ -18,6 +18,25 @@ if [ "$(stat -c %u "$HOME_DIR")" != "$(id -u agent)" ]; then
     chown -R agent:agent "$HOME_DIR"
 fi
 
+# Periodically hand freed blocks back to the host. The rootfs and home volume
+# are sparse disk images; without discards, deleted files (cargo target dirs,
+# sccache) keep their blocks allocated on the host forever. Needs
+# CAP_SYS_ADMIN, which the launcher grants via --cap-add.
+TRIM_INTERVAL="${AGENT_TRIM_INTERVAL:-300}"
+if [ "$TRIM_INTERVAL" -gt 0 ] 2>/dev/null; then
+    if fstrim "$HOME_DIR" >/dev/null 2>&1; then
+        (
+            while sleep "$TRIM_INTERVAL"; do
+                fstrim / >/dev/null 2>&1 || true
+                fstrim "$HOME_DIR" >/dev/null 2>&1 || true
+            done
+        ) </dev/null >/dev/null 2>&1 &
+        disown
+    else
+        echo "warning: fstrim not permitted (missing CAP_SYS_ADMIN?); disk images won't shrink automatically" >&2
+    fi
+fi
+
 if [ "$#" -eq 0 ]; then
     set -- claude
 fi

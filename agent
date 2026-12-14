@@ -34,6 +34,12 @@
 #   AGENT_CPUS    CPUs for the container VM        (default 4)
 #   AGENT_MEMORY  Memory for the container VM      (default 8g)
 #   AGENT_MOUNT   Optional host dir to bind-mount at /home/agent/work/host
+#   AGENT_VOLUME_SIZE  Size cap for the home volume, applied only when the
+#                 volume is first created (default 64g). The volume is a sparse
+#                 image on the host, so this bounds how much host disk it can
+#                 ever consume. Existing volumes are not resized.
+#   AGENT_TRIM_INTERVAL  Seconds between in-container fstrim runs that return
+#                 freed blocks to the host (default 300, 0 disables).
 #   AGENT_TERM    TERM value passed into the container (default xterm-256color)
 #                 Host terminals like Ghostty/Kitty/WezTerm set an exotic TERM
 #                 that the container's minimal terminfo db doesn't know, which
@@ -65,6 +71,8 @@ CONTAINER="agent-$NAME"
 VOLUME="agent-$NAME-home"
 CPUS="${AGENT_CPUS:-4}"
 MEMORY="${AGENT_MEMORY:-8g}"
+VOLUME_SIZE="${AGENT_VOLUME_SIZE:-64g}"
+TRIM_INTERVAL="${AGENT_TRIM_INTERVAL:-300}"
 WORKDIR=/home/agent/work
 
 # Allocate a TTY only when we have one (lets `./agent rust claude --version`
@@ -89,7 +97,7 @@ require_container_cli() {
 ensure_volume() {
     if ! container volume inspect "$VOLUME" >/dev/null 2>&1; then
         echo "creating persistent volume $VOLUME"
-        container volume create "$VOLUME"
+        container volume create -s "$VOLUME_SIZE" "$VOLUME"
     fi
 }
 
@@ -107,7 +115,17 @@ build_run_args() {
         --workdir "$WORKDIR"
         --env "CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX=$CONTAINER"
         --env "TERM=${AGENT_TERM:-xterm-256color}"
+        --env "AGENT_TRIM_INTERVAL=$TRIM_INTERVAL"
     )
+    # fstrim's FITRIM ioctl needs CAP_SYS_ADMIN. Without it the guest can't
+    # return freed blocks to the host and the sparse disk images only ever grow.
+    if [ "$TRIM_INTERVAL" != "0" ]; then
+        if container run --help 2>&1 | grep -q -- '--cap-add'; then
+            RUN_ARGS+=(--cap-add CAP_SYS_ADMIN)
+        else
+            echo "warning: this 'container' CLI has no --cap-add; automatic trim disabled" >&2
+        fi
+    fi
     if [ -n "${AGENT_MOUNT:-}" ]; then
         RUN_ARGS+=(--volume "$(cd "$AGENT_MOUNT" && pwd):$WORKDIR/host")
     fi

@@ -117,7 +117,47 @@ Environment knobs:
 | `AGENT_CPUS`   | `4`     | CPUs for the VM                                      |
 | `AGENT_MEMORY` | `8g`    | RAM for the VM (Rust builds want more than the 1g default) |
 | `AGENT_MOUNT`  | unset   | Host directory to bind-mount at `/home/agent/work/host` |
+| `AGENT_VOLUME_SIZE` | `64g` | Size cap for the home volume. Only applied when the volume is first created; existing volumes are not resized (see "Migrating an existing volume") |
+| `AGENT_TRIM_INTERVAL` | `300` | Seconds between in-container `fstrim` runs; `0` disables trim (and the `CAP_SYS_ADMIN` grant) |
 | `AGENT_TERM`   | `xterm-256color` | `TERM` passed into the container. Leave default unless you know the image has terminfo for your value — exotic host `TERM`s (Ghostty, Kitty, WezTerm) break `tmux` inside the container with "missing or unsuitable terminal" |
+
+## Disk usage
+
+The container rootfs and home volume are sparse images on the host. Deleting
+files in the guest doesn't shrink them unless the guest sends discards, so
+build-heavy repos (e.g. anything bundling DuckDB) can balloon the host disk.
+Two things bound this:
+
+- **Automatic trim.** The launcher passes `--cap-add CAP_SYS_ADMIN` and
+  `entrypoint.sh` runs `fstrim` on `/` and `/home/agent` at boot and every
+  `AGENT_TRIM_INTERVAL` seconds, so freed blocks are returned to the host
+  without a manual `clean`. If the CLI lacks `--cap-add`, or the capability
+  isn't honored, the entrypoint prints a warning and trim is skipped; use
+  `./agent rust clean` instead. Note `CAP_SYS_ADMIN` is broad; it applies
+  inside the container's VM only.
+- **Volume size cap.** New home volumes are created with
+  `container volume create -s $AGENT_VOLUME_SIZE` (default 64g).
+
+### Migrating an existing volume
+
+Volumes created before the size cap are uncapped and can't be resized in
+place. To move to a capped volume without losing data (stop the agent
+container first):
+
+```sh
+container volume create -s 64g agent-rust-home-new
+container run --rm \
+    --volume agent-rust-home:/old --volume agent-rust-home-new:/new \
+    --entrypoint cp agent-rust:latest -a /old/. /new/
+# Verify the copy, then swap names (there is no volume rename):
+container volume delete agent-rust-home
+container volume create -s 64g agent-rust-home
+container run --rm \
+    --volume agent-rust-home-new:/old --volume agent-rust-home:/new \
+    --entrypoint cp agent-rust:latest -a /old/. /new/
+container volume delete agent-rust-home-new
+```
+
 
 ## Layout
 
